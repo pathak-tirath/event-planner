@@ -1,17 +1,36 @@
 # Gather — Event Planner
 
-A small full stack event planner built with Next.js and PostgreSQL. Create events with a title, date and time, location, and optional details. The home page lists upcoming events and can search them by title, location, or details.
+A role-aware event workspace built with Next.js and SQLite. Administrators manage spaces and events and can see RSVP totals and individual responses. Members can browse spaces, accept or decline events, download calendar invites, and receive in-app notifications.
 
 ## Get started
 
-1. Install the project dependencies with `npm install`.
-2. Create a PostgreSQL database named `event_planner` (or choose another database and use its connection URL).
-3. Copy `.env.example` to `.env.local` and set `DATABASE_URL`.
-4. Start the app with `npm run dev` and open [http://localhost:3000](http://localhost:3000).
+1. Install dependencies with `npm install`.
+2. Start the app with `npm run dev`.
+3. Open [http://localhost:3000](http://localhost:3000).
 
-The API creates the `events` table on first use. The matching SQL is in `database/schema.sql` if you prefer to create it yourself. Hosted databases that require TLS can use `DATABASE_SSL=true`.
+Events and account data are stored locally in `data/events.db`, which is created automatically and ignored by Git.
+
+## Local accounts
+
+- Administrator: `admin@gather.local` / `Admin123!`
+- Member: `user@gather.local` / `User123!`
+
+These accounts are seeded for local development. Change the authentication setup and credentials before using this application in production.
+
+## Roles
+
+- Administrators can create, edit, and delete events; create and manage spaces; and inspect RSVP counts and member responses.
+- Members explicitly join or leave spaces. They only see pending events and receive notifications for joined spaces.
+- Accepted and declined events move into a response-history section with their date, time, location, status, and calendar download.
+
+When an administrator creates an event, Gather creates a persistent notification for every member.
 
 ## API
 
-- `GET /api/events` — list the next 100 events, including events that started within the last day.
-- `POST /api/events` — create an event. Required fields: `title`, `location`, and ISO `startsAt`; `description` is optional.
+- `GET /api/events` — list authenticated events and role-specific RSVP details.
+- `POST`, `PATCH`, `DELETE /api/events` — administrator-only event management.
+- `GET`, `POST`, `PATCH`, `DELETE /api/spaces` — authenticated listing and administrator-only management.
+- `POST /api/rsvps` — member-only accept or decline response.
+- `POST`, `DELETE /api/memberships` — member space subscriptions.
+- `GET /api/events/:id/calendar` — authenticated iCalendar download.
+- `GET`, `PATCH /api/notifications` — member notification inbox and read state.

@@ -1,79 +1,82 @@
-import { db, ensureEventsTable } from "@/lib/db";
+import { connection } from "next/server";
+import { isResponse, requireUser } from "@/lib/auth";
+import { objectBody, positiveId } from "@/lib/api";
+import { deleteEvent, insertEvent, listAttendees, listEvents, notifyUsers, updateEvent, type EventInput } from "@/lib/db";
 
-
-type EventRow = {
-  id: string;
-  title: string;
-  description: string | null;
-  location: string;
-  starts_at: Date;
-};
-
-function serializeEvent(row: EventRow) {
-  return {
-    id: Number(row.id),
-    title: row.title,
-    description: row.description,
-    location: row.location,
-    startsAt: new Date(row.starts_at).toISOString(),
-  };
-}
-
-export async function GET() {
-  try {
-    await ensureEventsTable();
-    const result = await db.query<EventRow>(
-      `SELECT id, title, description, location, starts_at
-       FROM events WHERE starts_at >= NOW() - INTERVAL '1 day'
-       ORDER BY starts_at ASC LIMIT 100`,
-    );
-    return Response.json(result.rows.map(serializeEvent), {
-      headers: { "Cache-Control": "no-store" },
-    });
-  } catch (error) {
-    console.error("Failed to load events", error);
-    return Response.json({ error: "Could not load events." }, { status: 500 });
-  }
-}
-
-export async function POST(request: Request) {
-  let input: unknown;
-  try {
-    input = await request.json();
-  } catch {
-    return Response.json({ error: "Please submit valid event details." }, { status: 400 });
-  }
-
-  const body = input as Record<string, unknown>;
+function validateEvent(body: Record<string, unknown>): EventInput | Response {
   const title = typeof body.title === "string" ? body.title.trim() : "";
   const location = typeof body.location === "string" ? body.location.trim() : "";
   const description = typeof body.description === "string" ? body.description.trim() : "";
   const startsAt = typeof body.startsAt === "string" ? new Date(body.startsAt) : null;
+  const spaceId = positiveId(body.spaceId);
+  if (!title || title.length > 120) return Response.json({ error: "Event name is required (up to 120 characters)." }, { status: 400 });
+  if (!location || location.length > 160) return Response.json({ error: "Location is required (up to 160 characters)." }, { status: 400 });
+  if (description.length > 500) return Response.json({ error: "Details must be 500 characters or fewer." }, { status: 400 });
+  if (!startsAt || Number.isNaN(startsAt.getTime())) return Response.json({ error: "Please choose a valid date and time." }, { status: 400 });
+  if (startsAt.getTime() <= Date.now()) return Response.json({ error: "Event date and time must be in the future." }, { status: 400 });
+  if (!spaceId) return Response.json({ error: "Please choose a valid space." }, { status: 400 });
+  return { title, description: description || null, location, startsAt: startsAt.toISOString(), spaceId };
+}
 
-  if (!title || title.length > 120) {
-    return Response.json({ error: "Event name is required (up to 120 characters)." }, { status: 400 });
-  }
-  if (!location || location.length > 160) {
-    return Response.json({ error: "Location is required (up to 160 characters)." }, { status: 400 });
-  }
-  if (description.length > 500) {
-    return Response.json({ error: "Details must be 500 characters or fewer." }, { status: 400 });
-  }
-  if (!startsAt || Number.isNaN(startsAt.getTime())) {
-    return Response.json({ error: "Please choose a valid date and time." }, { status: 400 });
-  }
+export async function GET(request: Request) {
+  await connection();
+  const user = await requireUser();
+  if (isResponse(user)) return user;
+  const view = new URL(request.url).searchParams.get("view");
+  const visibleEvents = listEvents(user.id).filter((event) => {
+    if (user.role === "admin") return true;
+    if (view === "history") return event.myStatus !== null;
+    return event.joinedSpace && event.myStatus === null;
+  });
+  const events = visibleEvents.map((event) => ({
+    ...event,
+    attendees: user.role === "admin" ? listAttendees(event.id) : undefined,
+  }));
+  return Response.json(events, { headers: { "Cache-Control": "no-store" } });
+}
 
+export async function POST(request: Request) {
+  const user = await requireUser("admin");
+  if (isResponse(user)) return user;
+  const body = await objectBody(request);
+  if (!body) return Response.json({ error: "Please submit valid event details." }, { status: 400 });
+  const input = validateEvent(body);
+  if (input instanceof Response) return input;
   try {
-    await ensureEventsTable();
-    const result = await db.query<EventRow>(
-      `INSERT INTO events (title, description, location, starts_at)
-       VALUES ($1, $2, $3, $4)
-       RETURNING id, title, description, location, starts_at`,
-      [title, description || null, location, startsAt.toISOString()],
-    );
-    return Response.json(serializeEvent(result.rows[0]), { status: 201 });
+    const event = insertEvent(input, user.id);
+    notifyUsers(event);
+    return Response.json({ ...event, attendees: listAttendees(event.id) }, { status: 201 });
   } catch (error) {
     console.error("Failed to create event", error);
-    return Response.json({ error: "Could not save the event. Check your database setup." }, { status: 500 });
+    return Response.json({ error: "Could not create the event. Check the selected space." }, { status: 500 });
   }
+}
+
+export async function PATCH(request: Request) {
+  const user = await requireUser("admin");
+  if (isResponse(user)) return user;
+  const body = await objectBody(request);
+  if (!body) return Response.json({ error: "Please submit valid event details." }, { status: 400 });
+  const id = positiveId(body.id);
+  if (!id) return Response.json({ error: "A valid event ID is required." }, { status: 400 });
+  const input = validateEvent(body);
+  if (input instanceof Response) return input;
+  try {
+    const event = updateEvent(id, input, user.id);
+    if (!event) return Response.json({ error: "Event not found." }, { status: 404 });
+    return Response.json({ ...event, attendees: listAttendees(event.id) });
+  } catch (error) {
+    console.error("Failed to update event", error);
+    return Response.json({ error: "Could not update the event. Check the selected space." }, { status: 500 });
+  }
+}
+
+export async function DELETE(request: Request) {
+  const user = await requireUser("admin");
+  if (isResponse(user)) return user;
+  const body = await objectBody(request);
+  const id = positiveId(body?.id);
+  if (!id) return Response.json({ error: "A valid event ID is required." }, { status: 400 });
+  if (!deleteEvent(id)) return Response.json({ error: "Event not found." }, { status: 404 });
+  return new Response(null, { status: 204 });
 }
