@@ -5,7 +5,7 @@ import { listNotifications, markNotificationsRead } from "@/lib/db";
 export async function GET() {
   const user = await requireUser("user");
   if (isResponse(user)) return user;
-  return Response.json(listNotifications(user.id), { headers: { "Cache-Control": "no-store" } });
+  return Response.json(await listNotifications(user.id), { headers: { "Cache-Control": "no-store" } });
 }
 
 export async function PATCH(request: Request) {
@@ -18,6 +18,6 @@ export async function PATCH(request: Request) {
     if (!parsedId) return Response.json({ error: "Invalid notification ID." }, { status: 400 });
     id = parsedId;
   }
-  if (!markNotificationsRead(user.id, id)) return Response.json({ error: "Notification not found." }, { status: 404 });
-  return Response.json(listNotifications(user.id));
+  if (!await markNotificationsRead(user.id, id)) return Response.json({ error: "Notification not found." }, { status: 404 });
+  return Response.json(await listNotifications(user.id));
 }

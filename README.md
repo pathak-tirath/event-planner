@@ -10,12 +10,41 @@ A role-aware event workspace built with Next.js and SQLite. Administrators manag
 
 Events and account data are stored locally in `data/events.db`, which is created automatically and ignored by Git.
 
+## Run with Docker Compose
+
+Create a `.env` file beside `compose.yaml` and set `GATHER_ADMIN_PASSWORD`
+and `GATHER_MEMBER_PASSWORD` to two distinct passwords of at least 16 characters.
+
+```sh
+docker compose up --build -d
+```
+
+Open [http://localhost:3000](http://localhost:3000) and sign in as
+`admin@gather.local` or `user@gather.local` with the corresponding password.
+If port 3000 is occupied, set `GATHER_PORT` in `.env` and open that port instead.
+The app initializes the libSQL database on first sign-in. Compose starts with a
+fresh database in the `db-data` volume. `docker compose down` stops both
+services and keeps the volume for the next run.
+
 ## Local accounts
 
 - Administrator: `admin@gather.local` / `Admin123!`
 - Member: `user@gather.local` / `User123!`
 
-These accounts are seeded for local development. Change the authentication setup and credentials before using this application in production.
+These credentials are for local development. Production uses private initial passwords supplied through environment variables.
+
+## Free cloud deployment
+
+For personal, non-commercial use, deploy to Vercel Hobby and connect a Turso Cloud database on its Free plan. In the Vercel project, use Node.js 24 and set these server-side environment variables for Production before deploying:
+
+| Variable | Value |
+| --- | --- |
+| `TURSO_DATABASE_URL` | The Turso database URL |
+| `TURSO_AUTH_TOKEN` | A database token with write access |
+| `GATHER_ADMIN_PASSWORD` | A unique password of at least 16 characters for `admin@gather.local` |
+| `GATHER_MEMBER_PASSWORD` | A different password of at least 16 characters for `user@gather.local` |
+
+The app initializes a new hosted database on first sign-in. Existing events in `data/events.db` stay local unless you explicitly import them. The initial passwords are used when an account is created or still uses a local demo password.
 
 ## Roles
 

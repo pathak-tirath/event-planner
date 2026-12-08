@@ -13,9 +13,9 @@ export async function POST(request: Request) {
   const password = typeof body?.password === "string" ? body.password : "";
   if (!email || !password) return Response.json({ error: "Email and password are required." }, { status: 400 });
 
-  const user = authenticateUser(email, password);
+  const user = await authenticateUser(email, password);
   if (!user) return Response.json({ error: "Incorrect email or password." }, { status: 401 });
-  const session = createSession(user.id);
+  const session = await createSession(user.id);
   (await cookies()).set(SESSION_COOKIE, session.token, {
     httpOnly: true,
     sameSite: "lax",
@@ -28,7 +28,7 @@ export async function POST(request: Request) {
 
 export async function DELETE() {
   const store = await cookies();
-  removeSession(store.get(SESSION_COOKIE)?.value);
+  await removeSession(store.get(SESSION_COOKIE)?.value);
   store.delete(SESSION_COOKIE);
   return new Response(null, { status: 204 });
 }

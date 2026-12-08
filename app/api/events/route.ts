@@ -23,15 +23,15 @@ export async function GET(request: Request) {
   const user = await requireUser();
   if (isResponse(user)) return user;
   const view = new URL(request.url).searchParams.get("view");
-  const visibleEvents = listEvents(user.id).filter((event) => {
+  const visibleEvents = (await listEvents(user.id)).filter((event) => {
     if (user.role === "admin") return true;
     if (view === "history") return event.myStatus !== null;
     return event.joinedSpace && event.myStatus === null;
   });
-  const events = visibleEvents.map((event) => ({
+  const events = await Promise.all(visibleEvents.map(async (event) => ({
     ...event,
-    attendees: user.role === "admin" ? listAttendees(event.id) : undefined,
-  }));
+    attendees: user.role === "admin" ? await listAttendees(event.id) : undefined,
+  })));
   return Response.json(events, { headers: { "Cache-Control": "no-store" } });
 }
 
@@ -43,9 +43,9 @@ export async function POST(request: Request) {
   const input = validateEvent(body);
   if (input instanceof Response) return input;
   try {
-    const event = insertEvent(input, user.id);
-    notifyUsers(event);
-    return Response.json({ ...event, attendees: listAttendees(event.id) }, { status: 201 });
+    const event = await insertEvent(input, user.id);
+    await notifyUsers(event);
+    return Response.json({ ...event, attendees: await listAttendees(event.id) }, { status: 201 });
   } catch (error) {
     console.error("Failed to create event", error);
     return Response.json({ error: "Could not create the event. Check the selected space." }, { status: 500 });
@@ -62,9 +62,9 @@ export async function PATCH(request: Request) {
   const input = validateEvent(body);
   if (input instanceof Response) return input;
   try {
-    const event = updateEvent(id, input, user.id);
+    const event = await updateEvent(id, input, user.id);
     if (!event) return Response.json({ error: "Event not found." }, { status: 404 });
-    return Response.json({ ...event, attendees: listAttendees(event.id) });
+    return Response.json({ ...event, attendees: await listAttendees(event.id) });
   } catch (error) {
     console.error("Failed to update event", error);
     return Response.json({ error: "Could not update the event. Check the selected space." }, { status: 500 });
@@ -77,6 +77,6 @@ export async function DELETE(request: Request) {
   const body = await objectBody(request);
   const id = positiveId(body?.id);
   if (!id) return Response.json({ error: "A valid event ID is required." }, { status: 400 });
-  if (!deleteEvent(id)) return Response.json({ error: "Event not found." }, { status: 404 });
+  if (!await deleteEvent(id)) return Response.json({ error: "Event not found." }, { status: 404 });
   return new Response(null, { status: 204 });
 }

@@ -1,0 +1,25 @@
+services:
+  app:
+    build: .
+    environment:
+      LIBSQL_DATABASE_URL: http://db:8080
+      GATHER_ADMIN_PASSWORD: ${GATHER_ADMIN_PASSWORD:?Set GATHER_ADMIN_PASSWORD in .env}
+      GATHER_MEMBER_PASSWORD: ${GATHER_MEMBER_PASSWORD:?Set GATHER_MEMBER_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:${GATHER_PORT:-3000}:3000"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  db:
+    image: ghcr.io/tursodatabase/libsql-server:d6c75af
+    volumes:
+      - db-data:/var/lib/sqld
+    healthcheck:
+      test: ["CMD", "bash", "-c", "true > /dev/tcp/127.0.0.1/8080"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+volumes:
+  db-data:

@@ -1,7 +1,8 @@
 import { mkdirSync } from "node:fs";
 import { randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
+import { createClient, type Client, type InValue, type Transaction } from "@libsql/client";
 
 export type Role = "admin" | "user";
 export type RsvpStatus = "accepted" | "declined";
@@ -79,7 +80,7 @@ type EventSqlRow = {
   joined_space: number;
 };
 
-const globalForDatabase = globalThis as typeof globalThis & { eventPlannerSqlite?: DatabaseSync };
+const globalForDatabase = globalThis as typeof globalThis & { eventPlannerDatabase?: Promise<Client> };
 
 function hashPassword(password: string) {
   const salt = randomBytes(16);
@@ -95,15 +96,69 @@ function verifyPassword(password: string, stored: string) {
   return expected.length === actual.length && timingSafeEqual(expected, actual);
 }
 
-function database() {
-  if (globalForDatabase.eventPlannerSqlite) return globalForDatabase.eventPlannerSqlite;
+const demoAdminPassword = "Admin123!";
+const demoMemberPassword = "User123!";
 
-  const filename = process.env.SQLITE_PATH || path.join(process.cwd(), "data", "events.db");
-  mkdirSync(path.dirname(filename), { recursive: true });
-  const db = new DatabaseSync(filename);
-  db.exec(`
-    PRAGMA journal_mode = WAL;
-    PRAGMA foreign_keys = ON;
+async function seedAccounts(db: Transaction, adminPassword: string, memberPassword: string, privateAccounts: boolean) {
+  const accounts = [
+    { name: "Gather Admin", email: "admin@gather.local", role: "admin", password: adminPassword, demoPassword: demoAdminPassword },
+    { name: "Nina User", email: "user@gather.local", role: "user", password: memberPassword, demoPassword: demoMemberPassword },
+  ];
+
+  for (const account of accounts) {
+    const { rows: [existing] } = await db.execute({
+      sql: "SELECT id, password_hash FROM users WHERE email = ?",
+      args: [account.email],
+    });
+    if (existing && (!privateAccounts || !verifyPassword(account.demoPassword, String(existing.password_hash)))) continue;
+
+    await db.execute({
+      sql: `INSERT INTO users (name, email, role, password_hash) VALUES (?, ?, ?, ?)
+        ON CONFLICT(email) DO UPDATE SET password_hash = excluded.password_hash`,
+      args: [account.name, account.email, account.role, hashPassword(account.password)],
+    });
+    if (existing) {
+      await db.execute({ sql: "DELETE FROM sessions WHERE user_id = ?", args: [existing.id] });
+    }
+  }
+}
+
+function database() {
+  globalForDatabase.eventPlannerDatabase ??= initializeDatabase().catch((error: unknown) => {
+    delete globalForDatabase.eventPlannerDatabase;
+    throw error;
+  });
+  return globalForDatabase.eventPlannerDatabase;
+}
+
+async function initializeDatabase() {
+  const tursoUrl = process.env.TURSO_DATABASE_URL;
+  const authToken = process.env.TURSO_AUTH_TOKEN;
+  if ((tursoUrl || authToken || process.env.VERCEL === "1") && (!tursoUrl || !authToken)) {
+    throw new Error("Set both TURSO_DATABASE_URL and TURSO_AUTH_TOKEN for the hosted database.");
+  }
+  const url = tursoUrl || process.env.LIBSQL_DATABASE_URL;
+  const privateAccounts = process.env.NODE_ENV === "production" || Boolean(url);
+  const adminPassword = privateAccounts ? process.env.GATHER_ADMIN_PASSWORD : demoAdminPassword;
+  const memberPassword = privateAccounts ? process.env.GATHER_MEMBER_PASSWORD : demoMemberPassword;
+  if (!adminPassword || !memberPassword || (privateAccounts &&
+    (adminPassword.length < 16 || memberPassword.length < 16 || adminPassword === memberPassword))) {
+    throw new Error("Set GATHER_ADMIN_PASSWORD and GATHER_MEMBER_PASSWORD to distinct passwords of at least 16 characters.");
+  }
+
+  // A runtime SQLite file is outside the files bundled for deployment.
+  const filename = path.resolve(/* turbopackIgnore: true */ process.env.SQLITE_PATH || "data/events.db");
+  if (!url) mkdirSync(path.dirname(filename), { recursive: true });
+
+  const client = createClient({ url: url || pathToFileURL(filename).href, authToken });
+  try {
+    if (!url) {
+      await client.executeMultiple("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
+    }
+
+    const db = await client.transaction("write");
+    try {
+      await db.executeMultiple(`
     CREATE TABLE IF NOT EXISTS users (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       name TEXT NOT NULL,
@@ -158,29 +213,47 @@ function database() {
     );
     CREATE INDEX IF NOT EXISTS notifications_user_id_idx ON notifications (user_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS events_starts_at_idx ON events (starts_at);
-  `);
+      `);
+      const { rows: eventColumns } = await db.execute("PRAGMA table_info(events)");
+      if (!eventColumns.some((column) => column.name === "space_id")) {
+        await db.execute("ALTER TABLE events ADD COLUMN space_id INTEGER REFERENCES spaces(id)");
+      }
+      if (!eventColumns.some((column) => column.name === "created_by")) {
+        await db.execute("ALTER TABLE events ADD COLUMN created_by INTEGER REFERENCES users(id)");
+      }
+      await db.execute("CREATE INDEX IF NOT EXISTS events_space_id_idx ON events (space_id)");
+      await seedAccounts(db, adminPassword, memberPassword, privateAccounts);
+      await db.batch([
+        ["General", "Company-wide gatherings and shared plans"],
+        ["Workout", "Training sessions and active meetups"],
+        ["Travel", "Trips, itineraries, and adventures"],
+      ].map(([name, description]) => ({
+        sql: `INSERT OR IGNORE INTO spaces (name, description, created_by)
+          VALUES (?, ?, (SELECT id FROM users WHERE role = 'admin' ORDER BY id LIMIT 1))`,
+        args: [name, description],
+      })));
+      await db.batch([
+        "UPDATE events SET space_id = (SELECT id FROM spaces WHERE name = 'General') WHERE space_id IS NULL",
+        "UPDATE events SET created_by = (SELECT id FROM users WHERE role = 'admin' ORDER BY id LIMIT 1) WHERE created_by IS NULL",
+      ]);
+      await db.commit();
+    } finally {
+      db.close();
+    }
+    return client;
+  } catch (error) {
+    client.close();
+    throw error;
+  }
+}
 
-  const eventColumns = db.prepare("PRAGMA table_info(events)").all() as Array<{ name: string }>;
-  if (!eventColumns.some((column) => column.name === "space_id")) db.exec("ALTER TABLE events ADD COLUMN space_id INTEGER REFERENCES spaces(id)");
-  if (!eventColumns.some((column) => column.name === "created_by")) db.exec("ALTER TABLE events ADD COLUMN created_by INTEGER REFERENCES users(id)");
-  db.exec("CREATE INDEX IF NOT EXISTS events_space_id_idx ON events (space_id)");
+async function query<T>(sql: string, ...args: InValue[]) {
+  const { rows } = await execute(sql, ...args);
+  return rows as unknown as T[];
+}
 
-  db.prepare("INSERT OR IGNORE INTO users (name, email, password_hash, role) VALUES (?, ?, ?, 'admin')")
-    .run("Gather Admin", "admin@gather.local", hashPassword("Admin123!"));
-  db.prepare("INSERT OR IGNORE INTO users (name, email, password_hash, role) VALUES (?, ?, ?, 'user')")
-    .run("Nina User", "user@gather.local", hashPassword("User123!"));
-
-  const admin = db.prepare("SELECT id FROM users WHERE role = 'admin' ORDER BY id LIMIT 1").get() as { id: number };
-  const insertSpace = db.prepare("INSERT OR IGNORE INTO spaces (name, description, created_by) VALUES (?, ?, ?)");
-  insertSpace.run("General", "Company-wide gatherings and shared plans", admin.id);
-  insertSpace.run("Workout", "Training sessions and active meetups", admin.id);
-  insertSpace.run("Travel", "Trips, itineraries, and adventures", admin.id);
-  const general = db.prepare("SELECT id FROM spaces WHERE name = 'General'").get() as { id: number };
-  db.prepare("UPDATE events SET space_id = ? WHERE space_id IS NULL").run(general.id);
-  db.prepare("UPDATE events SET created_by = ? WHERE created_by IS NULL").run(admin.id);
-
-  globalForDatabase.eventPlannerSqlite = db;
-  return db;
+async function execute(sql: string, ...args: InValue[]) {
+  return (await database()).execute({ sql, args });
 }
 
 function userFromRow(row: unknown): AppUser | null {
@@ -189,62 +262,56 @@ function userFromRow(row: unknown): AppUser | null {
   return { id: value.id, name: value.name, email: value.email, role: value.role };
 }
 
-export function authenticateUser(email: string, password: string) {
-  const row = database().prepare("SELECT id, name, email, role, password_hash FROM users WHERE lower(email) = lower(?)").get(email) as
-    | { id: number; name: string; email: string; role: Role; password_hash: string }
-    | undefined;
+export async function authenticateUser(email: string, password: string) {
+  const [row] = await query<AppUser & { password_hash: string }>(
+    "SELECT id, name, email, role, password_hash FROM users WHERE lower(email) = lower(?)", email,
+  );
   if (!row || !verifyPassword(password, row.password_hash)) return null;
   return userFromRow(row);
 }
 
-export function createSession(userId: number) {
+export async function createSession(userId: number) {
   const token = randomBytes(32).toString("hex");
   const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
-  const db = database();
-  db.prepare("DELETE FROM sessions WHERE expires_at <= ?").run(new Date().toISOString());
-  db.prepare("INSERT INTO sessions (token, user_id, expires_at) VALUES (?, ?, ?)").run(token, userId, expiresAt);
+  await execute("DELETE FROM sessions WHERE expires_at <= ?", new Date().toISOString());
+  await execute("INSERT INTO sessions (token, user_id, expires_at) VALUES (?, ?, ?)", token, userId, expiresAt);
   return { token, expiresAt };
 }
 
-export function userForSession(token: string | undefined) {
+export async function userForSession(token: string | undefined) {
   if (!token) return null;
-  return userFromRow(database().prepare(
-    `SELECT u.id, u.name, u.email, u.role FROM sessions s
-     JOIN users u ON u.id = s.user_id WHERE s.token = ? AND s.expires_at > ?`,
-  ).get(token, new Date().toISOString()));
+  return userFromRow((await query(`SELECT u.id, u.name, u.email, u.role FROM sessions s
+     JOIN users u ON u.id = s.user_id WHERE s.token = ? AND s.expires_at > ?`, token, new Date().toISOString()))[0]);
 }
 
-export function removeSession(token: string | undefined) {
-  if (token) database().prepare("DELETE FROM sessions WHERE token = ?").run(token);
+export async function removeSession(token: string | undefined) {
+  if (token) await execute("DELETE FROM sessions WHERE token = ?", token);
 }
 
-export function listSpaces(userId?: number): Space[] {
-  return database().prepare(
-    `SELECT s.id, s.name, s.description, COUNT(e.id) AS event_count,
+export async function listSpaces(userId?: number): Promise<Space[]> {
+  return (await query(`SELECT s.id, s.name, s.description, COUNT(e.id) AS event_count,
        CASE WHEN ? IS NULL THEN 0 ELSE EXISTS(SELECT 1 FROM space_members sm WHERE sm.space_id = s.id AND sm.user_id = ?) END AS joined
      FROM spaces s LEFT JOIN events e ON e.space_id = s.id
-     GROUP BY s.id ORDER BY s.name`,
-  ).all(userId ?? null, userId ?? null).map((row) => {
+     GROUP BY s.id ORDER BY s.name`, userId ?? null, userId ?? null)).map((row) => {
     const value = row as { id: number; name: string; description: string | null; event_count: number; joined: number };
     return { id: value.id, name: value.name, description: value.description, eventCount: Number(value.event_count), joined: Boolean(value.joined) };
   });
 }
 
-export function createSpace(name: string, description: string | null, userId: number) {
-  const result = database().prepare("INSERT INTO spaces (name, description, created_by) VALUES (?, ?, ?)").run(name, description, userId);
-  return listSpaces().find((space) => space.id === Number(result.lastInsertRowid))!;
+export async function createSpace(name: string, description: string | null, userId: number) {
+  const result = await execute("INSERT INTO spaces (name, description, created_by) VALUES (?, ?, ?)", name, description, userId);
+  return (await listSpaces()).find((space) => space.id === Number(result.lastInsertRowid))!;
 }
 
-export function updateSpace(id: number, name: string, description: string | null) {
-  const result = database().prepare("UPDATE spaces SET name = ?, description = ? WHERE id = ?").run(name, description, id);
-  return result.changes ? listSpaces().find((space) => space.id === id) ?? null : null;
+export async function updateSpace(id: number, name: string, description: string | null) {
+  const result = await execute("UPDATE spaces SET name = ?, description = ? WHERE id = ?", name, description, id);
+  return result.rowsAffected ? (await listSpaces()).find((space) => space.id === id) ?? null : null;
 }
 
-export function deleteSpace(id: number): "deleted" | "not_found" | "in_use" {
-  const db = database();
-  const count = db.prepare("SELECT COUNT(*) AS count FROM events WHERE space_id = ?").get(id) as { count: number };
+export async function deleteSpace(id: number): Promise<"deleted" | "not_found" | "in_use"> {
+  const count = (await query("SELECT COUNT(*) AS count FROM events WHERE space_id = ?", id))[0] as { count: number };
   if (Number(count.count) > 0) return "in_use";
-  return db.prepare("DELETE FROM spaces WHERE id = ?").run(id).changes ? "deleted" : "not_found";
+  return (await execute("DELETE FROM spaces WHERE id = ?", id)).rowsAffected ? "deleted" : "not_found";
 }
 
 function mapEvent(row: EventSqlRow): EventRecord {
@@ -270,87 +337,75 @@ const eventSelect = `
     EXISTS(SELECT 1 FROM space_members sm WHERE sm.space_id = e.space_id AND sm.user_id = ?) AS joined_space
   FROM events e JOIN spaces s ON s.id = e.space_id JOIN users creator ON creator.id = e.created_by`;
 
-export function listEvents(userId: number) {
-  return (database().prepare(`${eventSelect} WHERE datetime(e.starts_at) >= datetime('now', '-1 day') ORDER BY e.starts_at ASC`).all(userId, userId) as EventSqlRow[]).map(mapEvent);
+export async function listEvents(userId: number) {
+  const rows = await query<EventSqlRow>(`${eventSelect} WHERE datetime(e.starts_at) >= datetime('now', '-1 day') ORDER BY e.starts_at ASC`, userId, userId);
+  return rows.map(mapEvent);
 }
 
-export function getEvent(id: number, userId: number) {
-  const row = database().prepare(`${eventSelect} WHERE e.id = ?`).get(userId, userId, id) as EventSqlRow | undefined;
+export async function getEvent(id: number, userId: number) {
+  const [row] = await query<EventSqlRow>(`${eventSelect} WHERE e.id = ?`, userId, userId, id);
   return row ? mapEvent(row) : null;
 }
 
-export function insertEvent(input: EventInput, userId: number) {
-  const result = database().prepare(
-    "INSERT INTO events (title, description, location, starts_at, space_id, created_by) VALUES (?, ?, ?, ?, ?, ?)",
-  ).run(input.title, input.description, input.location, input.startsAt, input.spaceId, userId);
-  return getEvent(Number(result.lastInsertRowid), userId)!;
+export async function insertEvent(input: EventInput, userId: number) {
+  const result = await execute("INSERT INTO events (title, description, location, starts_at, space_id, created_by) VALUES (?, ?, ?, ?, ?, ?)", input.title, input.description, input.location, input.startsAt, input.spaceId, userId);
+  return (await getEvent(Number(result.lastInsertRowid), userId))!;
 }
 
-export function updateEvent(id: number, input: EventInput, userId: number) {
-  const result = database().prepare(
-    "UPDATE events SET title = ?, description = ?, location = ?, starts_at = ?, space_id = ? WHERE id = ?",
-  ).run(input.title, input.description, input.location, input.startsAt, input.spaceId, id);
-  return result.changes ? getEvent(id, userId) : null;
+export async function updateEvent(id: number, input: EventInput, userId: number) {
+  const result = await execute("UPDATE events SET title = ?, description = ?, location = ?, starts_at = ?, space_id = ? WHERE id = ?", input.title, input.description, input.location, input.startsAt, input.spaceId, id);
+  return result.rowsAffected ? getEvent(id, userId) : null;
 }
 
-export function deleteEvent(id: number) {
-  return database().prepare("DELETE FROM events WHERE id = ?").run(id).changes === 1;
+export async function deleteEvent(id: number) {
+  return (await execute("DELETE FROM events WHERE id = ?", id)).rowsAffected === 1;
 }
 
-export function listAttendees(eventId: number): Attendee[] {
-  return database().prepare(
-    `SELECT u.id, u.name, u.email, COALESCE(r.status, 'pending') AS status
+export async function listAttendees(eventId: number): Promise<Attendee[]> {
+  return (await query(`SELECT u.id, u.name, u.email, COALESCE(r.status, 'pending') AS status
      FROM users u LEFT JOIN rsvps r ON r.user_id = u.id AND r.event_id = ?
-     WHERE u.role = 'user' ORDER BY u.name`,
-  ).all(eventId) as Attendee[];
+     WHERE u.role = 'user' ORDER BY u.name`, eventId)) as Attendee[];
 }
 
-export function setRsvp(eventId: number, userId: number, status: RsvpStatus) {
-  const db = database();
-  const event = db.prepare("SELECT id FROM events WHERE id = ?").get(eventId);
+export async function setRsvp(eventId: number, userId: number, status: RsvpStatus) {
+  const event = (await query("SELECT id FROM events WHERE id = ?", eventId))[0];
   if (!event) return false;
-  db.prepare(
-    `INSERT INTO rsvps (event_id, user_id, status, updated_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP)
-     ON CONFLICT(event_id, user_id) DO UPDATE SET status = excluded.status, updated_at = CURRENT_TIMESTAMP`,
-  ).run(eventId, userId, status);
+  await execute(`INSERT INTO rsvps (event_id, user_id, status, updated_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+     ON CONFLICT(event_id, user_id) DO UPDATE SET status = excluded.status, updated_at = CURRENT_TIMESTAMP`, eventId, userId, status);
   return true;
 }
 
-export function notifyUsers(event: EventRecord) {
-  database().prepare(
-    `INSERT INTO notifications (user_id, title, message, event_id)
-     SELECT user_id, ?, ?, ? FROM space_members WHERE space_id = ?`,
-  ).run("New event in " + event.spaceName, `${event.title} · ${new Date(event.startsAt).toLocaleString("en")}`, event.id, event.spaceId);
+export async function notifyUsers(event: EventRecord) {
+  await execute(`INSERT INTO notifications (user_id, title, message, event_id)
+     SELECT user_id, ?, ?, ? FROM space_members WHERE space_id = ?`, "New event in " + event.spaceName, `${event.title} · ${new Date(event.startsAt).toLocaleString("en")}`, event.id, event.spaceId);
 }
 
-export function listNotifications(userId: number): AppNotification[] {
-  return database().prepare(
-    `SELECT id, title, message, event_id, read_at, created_at
+export async function listNotifications(userId: number): Promise<AppNotification[]> {
+  return (await query(`SELECT id, title, message, event_id, read_at, created_at
      FROM notifications n WHERE user_id = ? AND (
        event_id IS NULL OR EXISTS(
          SELECT 1 FROM events e JOIN space_members sm ON sm.space_id = e.space_id
          WHERE e.id = n.event_id AND sm.user_id = n.user_id
        )
-     ) ORDER BY created_at DESC LIMIT 30`,
-  ).all(userId).map((row) => {
+     ) ORDER BY created_at DESC LIMIT 30`, userId)).map((row) => {
     const value = row as { id: number; title: string; message: string; event_id: number | null; read_at: string | null; created_at: string };
     return { id: value.id, title: value.title, message: value.message, eventId: value.event_id, read: value.read_at !== null, createdAt: value.created_at };
   });
 }
 
-export function markNotificationsRead(userId: number, id?: number) {
-  if (id) return database().prepare("UPDATE notifications SET read_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?").run(id, userId).changes > 0;
-  database().prepare("UPDATE notifications SET read_at = CURRENT_TIMESTAMP WHERE user_id = ? AND read_at IS NULL").run(userId);
+export async function markNotificationsRead(userId: number, id?: number) {
+  if (id) return (await execute("UPDATE notifications SET read_at = CURRENT_TIMESTAMP WHERE id = ? AND user_id = ?", id, userId)).rowsAffected > 0;
+  await execute("UPDATE notifications SET read_at = CURRENT_TIMESTAMP WHERE user_id = ? AND read_at IS NULL", userId);
   return true;
 }
 
-export function joinSpace(spaceId: number, userId: number) {
-  const exists = database().prepare("SELECT id FROM spaces WHERE id = ?").get(spaceId);
+export async function joinSpace(spaceId: number, userId: number) {
+  const exists = (await query("SELECT id FROM spaces WHERE id = ?", spaceId))[0];
   if (!exists) return false;
-  database().prepare("INSERT OR IGNORE INTO space_members (space_id, user_id) VALUES (?, ?)").run(spaceId, userId);
+  await execute("INSERT OR IGNORE INTO space_members (space_id, user_id) VALUES (?, ?)", spaceId, userId);
   return true;
 }
 
-export function leaveSpace(spaceId: number, userId: number) {
-  return database().prepare("DELETE FROM space_members WHERE space_id = ? AND user_id = ?").run(spaceId, userId).changes > 0;
+export async function leaveSpace(spaceId: number, userId: number) {
+  return (await execute("DELETE FROM space_members WHERE space_id = ? AND user_id = ?", spaceId, userId)).rowsAffected > 0;
 }

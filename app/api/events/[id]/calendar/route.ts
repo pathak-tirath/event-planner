@@ -10,7 +10,7 @@ export async function GET(_request: Request, context: RouteContext<"/api/events/
   const { id: value } = await context.params;
   const id = Number(value);
   if (!Number.isSafeInteger(id) || id <= 0) return Response.json({ error: "Invalid event ID." }, { status: 400 });
-  const event = getEvent(id, user.id);
+  const event = await getEvent(id, user.id);
   if (!event) return Response.json({ error: "Event not found." }, { status: 404 });
 
   const start = new Date(event.startsAt);
