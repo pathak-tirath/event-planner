@@ -26,6 +26,12 @@ The app initializes the libSQL database on first sign-in. Compose starts with a
 fresh database in the `db-data` volume. `docker compose down` stops both
 services and keeps the volume for the next run.
 
+## Continuous integration
+
+The Build and test workflow runs on pushes and pull requests. It checks lint,
+builds the Docker image, and tests admin sign-in and space creation against a
+fresh libSQL database. The workflow uses its own test credentials.
+
 ## Local accounts
 
 - Administrator: `admin@gather.local` / `Admin123!`
